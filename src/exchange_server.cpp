@@ -25,7 +25,7 @@ enum class ClientRole { UNKNOWN, TRADER, MARKET_DATA };
 
 struct Order {
   OrderId id;
-  int owner;
+  unsigned long long owner;
   Instrument instrument;
   Quantity remaining;
   Price price;
@@ -33,7 +33,7 @@ struct Order {
 };
 
 struct Execution {
-  int owner;
+  unsigned long long owner;
   OrderType type;
   Instrument instrument;
   Quantity quantity;
@@ -42,6 +42,7 @@ struct Execution {
 };
 
 struct Client {
+  unsigned long long id;
   ClientRole role = ClientRole::UNKNOWN;
   std::string username;
   std::string input;
@@ -85,7 +86,7 @@ class MatchingEngine {
   std::vector<Order> orders_;
 
  public:
-  bool Cancel(OrderId id, int owner) {
+  bool Cancel(OrderId id, unsigned long long owner) {
     auto order = std::find_if(
         orders_.begin(), orders_.end(), [id, owner](const Order& candidate) {
           return candidate.id == id && candidate.owner == owner;
@@ -170,6 +171,7 @@ int main() {
   std::unordered_map<int, Client> clients;
   MatchingEngine engine;
   OrderId nextOrderId = 0;
+  unsigned long long nextClientId = 0;
 
   auto disconnect = [&](size_t index) {
     int fd = fds[index].fd;
@@ -191,7 +193,9 @@ int main() {
         int clientFd = accept(server_fd, nullptr, nullptr);
         if (clientFd >= 0) {
           fds.push_back({clientFd, POLLIN, 0});
-          clients.emplace(clientFd, Client{});
+          Client newClient;
+          newClient.id = nextClientId++;
+          clients.emplace(clientFd, std::move(newClient));
           std::cout << "New Client Connected.\n";
         }
         continue;
@@ -269,7 +273,7 @@ int main() {
             SendLine(fd, "ERROR invalid order");
           else {
             Order order{nextOrderId++,
-                        fd,
+                        client.id,
                         instrument,
                         quantity,
                         price,
@@ -278,11 +282,14 @@ int main() {
             for (const Execution& execution : engine.Add(order)) {
               std::string side =
                   execution.type == OrderType::BUY ? "BOUGHT" : "SOLD";
-              if (clients.count(execution.owner))
-                SendLine(execution.owner,
+              for (const auto& entry : clients) {
+                if (entry.second.id != execution.owner) continue;
+                SendLine(entry.first,
                          side + " " + InstrumentName(execution.instrument) +
                              " " + std::to_string(execution.quantity) + " " +
                              std::to_string(execution.price));
+                break;
+              }
               if (execution.notifyMarket)
                 for (const auto& entry : clients)
                   if (entry.second.role == ClientRole::MARKET_DATA &&
@@ -300,7 +307,7 @@ int main() {
           if (client.role != ClientRole::TRADER ||
               !ParseNumber(orderText, 0, std::numeric_limits<int>::max(),
                            orderId) ||
-              !extra.empty() || !engine.Cancel(orderId, fd))
+              !extra.empty() || !engine.Cancel(orderId, client.id))
             SendLine(fd, "ERROR cannot cancel order");
           else
             SendLine(fd, "ORDER_CANCELLED " + std::to_string(orderId));
