@@ -7,7 +7,52 @@
 #include <csignal>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+using Quantity = unsigned int;
+using Price = unsigned int;
+using OrderId = unsigned int;
+
+enum class Instrument { JNST, IMCT };
+enum class TraderClientAction { LOGIN, BUY, SELL, CANCEL, QUIT };
+enum class MarketDataClientAction { SUBSCRIBE, UNSUBSCRIBE, QUIT };
+enum class ServerMessage {
+  OK,
+  ERROR,
+  ORDER_ACCEPTED,
+  ORDER_CANCELLED,
+  BOUGHT,
+  SOLD,
+  TRADE
+};
+
+class Order {
+ private:
+  OrderId orderId;
+  Instrument instrument;
+  Quantity initialQuantity;
+  Quantity remainingQuantity;
+  Price price;
+
+ public:
+  Order(OrderId orderId, Instrument instrument, Quantity quantity, Price price)
+      : orderId{orderId},
+        instrument{instrument},
+        initialQuantity{quantity},
+        remainingQuantity{quantity},
+        price{price} {}
+  OrderId GetOrderId() { return orderId; }
+  Instrument GetInstrument() { return instrument; }
+  Quantity GetInitialQuantity() { return initialQuantity; }
+  Quantity GetRemainingQuantity() { return remainingQuantity; }
+  Price GetPrice() { return price; }
+};
+
+class MatchingEngine {
+  unordered_map < Price,
+  // doing this rn
+};
 
 int server_fd;
 void handle_sigint([[__maybe_unused__]] int sig) {
