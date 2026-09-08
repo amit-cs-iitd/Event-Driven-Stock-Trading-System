@@ -98,10 +98,9 @@ void NotifyExecutions(const std::vector<Execution>& executions,
   }
 }
 
-bool ExecuteCommand(
-    int fd, const Command& command, ConnectedClient& client,
-    const std::unordered_map<int, ConnectedClient>& clients,
-    MatchingEngine& engine, OrderId& nextOrderId) {
+bool ExecuteCommand(int fd, const Command& command, ConnectedClient& client,
+                    const std::unordered_map<int, ConnectedClient>& clients,
+                    MatchingEngine& engine, OrderId& nextOrderId) {
   if (command.type == CommandType::INVALID) {
     SendLine(fd, "ERROR " + command.error);
   } else if (command.type == CommandType::QUIT) {
@@ -138,11 +137,10 @@ bool ExecuteCommand(
       SendLine(fd, "ERROR order id limit reached");
     } else {
       Side side = command.type == CommandType::BUY ? Side::BUY : Side::SELL;
-      auto order = std::make_shared<Order>(nextOrderId++, command.instrument,
-                                           client.id, side, command.price,
-                                           command.quantity);
-      SendLine(fd,
-               "ORDER_ACCEPTED " + std::to_string(order->GetOrderId()));
+      auto order =
+          std::make_shared<Order>(nextOrderId++, command.instrument, client.id,
+                                  side, command.price, command.quantity);
+      SendLine(fd, "ORDER_ACCEPTED " + std::to_string(order->GetOrderId()));
       NotifyExecutions(engine.AddOrder(std::move(order)), clients);
     }
   } else if (command.type == CommandType::CANCEL) {
@@ -202,7 +200,7 @@ int main(int argc, char* argv[]) {
     return 1;
   }
   RegisterRead(serverFd);
-  std::cout << "Exchange Server v3 listening on " << argv[1] << ":" << port
+  std::cout << "Exchange Server listening on " << argv[1] << ":" << port
             << " ...\n";
 
   std::unordered_map<int, ConnectedClient> clients;
@@ -234,7 +232,9 @@ int main(int argc, char* argv[]) {
       if (fd == serverFd) {
         int clientFd = accept(serverFd, nullptr, nullptr);
         if (clientFd >= 0) {
-          clients.emplace(clientFd, ConnectedClient{nextClientId++});
+          clients.emplace(
+              clientFd,
+              ConnectedClient{nextClientId++, ClientRole::UNKNOWN, {}, {}, {}});
           RegisterRead(clientFd);
         }
         continue;
