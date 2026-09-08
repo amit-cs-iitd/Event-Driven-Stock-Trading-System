@@ -8,4 +8,5 @@ add_executable(exchange_server src/exchange_server.cpp
 			   src/matching_engine.cpp src/command_parser.cpp)
 add_executable(trader_client src/trader_client.cpp)
 add_executable(market_data_client src/market_data_client.cpp)
+add_executable(idle_connection_generator src/idle_connection_generator.cpp)
 
