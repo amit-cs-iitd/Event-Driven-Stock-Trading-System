@@ -11,14 +11,22 @@
 #include "includes/port.h"
 
 int main(int argc, char* argv[]) {
-  if (argc != 3) {
+  const char* ip_arg;
+  const char* port_arg;
+  if (argc == 1) {
+    ip_arg = "127.0.0.1";
+    port_arg = "8080";
+  } else if (argc == 3) {
+    ip_arg = argv[1];
+    port_arg = argv[2];
+  } else {
     std::cerr << "Usage: " << argv[0] << " <server_ip> <port>\n";
     return 1;
   }
   Port port;
   in_addr serverAddress{};
-  if (!ParsePort(argv[2], port) ||
-      inet_pton(AF_INET, argv[1], &serverAddress) != 1) {
+  if (!ParsePort(port_arg, port) ||
+      inet_pton(AF_INET, ip_arg, &serverAddress) != 1) {
     std::cerr << "Invalid IPv4 address or port.\n";
     return 1;
   }

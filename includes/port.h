@@ -1,8 +1,10 @@
 #pragma once
 #include <exception>
 #include <string>
+
 constexpr unsigned long MAX_PORT_NUMBER = 65535;
 using Port = unsigned short;
+
 bool ParsePort(const char* text, Port& port) {
   try {
     size_t position = 0;

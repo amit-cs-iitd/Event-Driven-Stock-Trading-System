@@ -1,0 +1,49 @@
+experiment 1
+command : sockstat -4 -P tcp
+// sockstat displays info about network sockets
+// -4 shows IPv4 sockets only
+// -P tcp shows tcp sockets only
+terminal output
+agrim@freebsd-col334-a2:~/a2 % sockstat -4 -P tcp
+USER     COMMAND    PID   FD  PROTO     LOCAL ADDRESS         FOREIGN ADDRESS      
+agrim    exchange_s  1266 3   tcp4      127.0.0.1:5000        *:*
+agrim    exchange_s  1266 5   tcp4      127.0.0.1:5000        127.0.0.1:25062
+agrim    python3.12  1265 3   tcp4      127.0.0.1:25062       127.0.0.1:5000
+agrim    sshd-sessi  1195 7   tcp4      192.168.122.158:22    192.168.122.1:35634
+root     sshd-sessi  1192 7   tcp4      192.168.122.158:22    192.168.122.1:35634
+agrim    sshd-sessi   924 7   tcp4      192.168.122.158:22    192.168.122.1:48698
+root     sshd-sessi   921 7   tcp4      192.168.122.158:22    192.168.122.1:48698
+root     sshd         899 7   tcp4      *:22                  *:*
+agrim@freebsd-col334-a2:~/a2 % sockstat -4 -P tcp | grep 5000
+agrim    exchange_s  1266 3   tcp4      127.0.0.1:5000        *:*
+agrim    exchange_s  1266 5   tcp4      127.0.0.1:5000        127.0.0.1:25062
+agrim    python3.12  1265 3   tcp4      127.0.0.1:25062       127.0.0.1:5000
+agrim@freebsd-col334-a2:~/a2 % 
+
+explanation
+The `grep` output shows the three sockets involved in the connection:
+* **`exchange_s 1266 3 tcp4 127.0.0.1:5000 *:*`**
+This is your server's **listening socket** (File Descriptor 3). The foreign address is `*:*`, meaning it is passively listening for incoming connection requests from any address.
+* **`exchange_s 1266 5 tcp4 127.0.0.1:5000 127.0.0.1:25062`**
+This is your server's **connected socket** (File Descriptor 5). It was created by `accept()` when the client connected. It shows a specific foreign address and port (`127.0.0.1:25062`), representing the active data stream with that specific client.
+* **`python3.12 1265 3 tcp4 127.0.0.1:25062 127.0.0.1:5000`**
+This is the **client's socket**, showing the reverse connection from port 25062 back to your server on port 5000.
+**Answer:**
+The Exchange Server utilizes two TCP sockets: a listening socket and a connected socket.
+The listening socket differs by having a foreign address of `*:*`, indicating it is passively awaiting new connections, 
+whereas the connected socket has a fully defined foreign address and port (`127.0.0.1:25062`), representing the established, active byte stream with that specific client.
+
+-----
+experiment 2
+command : sockstat -4 -s -P tcp | grep 5000
+// -s for showing the TCP connection state LISTEN, ESTABLISHED, etc.
+terminal output
+agrim@freebsd-col334-a2:~/a2 % sockstat -4 -s -P tcp | grep 5000
+agrim    exchange_s  1376 3   tcp4      127.0.0.1:5000        *:*                   LISTEN
+agrim    exchange_s  1376 5   tcp4      127.0.0.1:5000        127.0.0.1:25922       ESTABLISHED
+agrim    python3.12  1375 3   tcp4      127.0.0.1:25922       127.0.0.1:5000        ESTABLISHED
+agrim@freebsd-col334-a2:~/a2 % sockstat -4 -s -P tcp | grep 5000
+agrim    exchange_s  1376 3   tcp4      127.0.0.1:5000        *:*                   LISTEN
+agrim@freebsd-col334-a2:~/a2 % 
+
+explanation
