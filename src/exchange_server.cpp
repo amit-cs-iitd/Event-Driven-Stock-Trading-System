@@ -1,327 +1,274 @@
+#include <arpa/inet.h>
 #include <netinet/in.h>
-#include <poll.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
-#include <limits>
+#include <memory>
 #include <set>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-using Quantity = unsigned int;
-using Price = unsigned int;
-using OrderId = unsigned int;
+#include "includes/command_parser.h"
+#include "includes/matching_engine.h"
+#include "includes/port.h"
 
-enum class Instrument { JNST, IMCT };
-enum class OrderType { BUY, SELL };
-enum class ClientRole { UNKNOWN, TRADER, MARKET_DATA };
+namespace {
 
-struct Order {
-  OrderId id;
-  unsigned long long owner;
-  Instrument instrument;
-  Quantity remaining;
-  Price price;
-  OrderType type;
-};
+int serverFd = -1;
+int eventQueue = -1;
 
-struct Execution {
-  unsigned long long owner;
-  OrderType type;
-  Instrument instrument;
-  Quantity quantity;
-  Price price;
-  bool notifyMarket;
-};
-
-struct Client {
-  unsigned long long id;
-  ClientRole role = ClientRole::UNKNOWN;
+struct ConnectedClient {
+  ClientId id;
+  ClientRole role{ClientRole::UNKNOWN};
   std::string username;
   std::string input;
   std::set<Instrument> subscriptions;
 };
 
-int server_fd = -1;
-
 std::string InstrumentName(Instrument instrument) {
   return instrument == Instrument::JNST ? "JNST" : "IMCT";
 }
 
-bool ParseInstrument(const std::string& text, Instrument& instrument) {
-  if (text == "JNST") {
-    instrument = Instrument::JNST;
-    return true;
-  }
-  if (text == "IMCT") {
-    instrument = Instrument::IMCT;
-    return true;
-  }
-  return false;
-}
-
-bool ParseNumber(const std::string& text, long long minimum, long long maximum,
-                 unsigned int& value) {
-  try {
-    size_t position = 0;
-    long long number = std::stoll(text, &position);
-    if (position != text.size() || number < minimum || number > maximum)
-      return false;
-    value = static_cast<unsigned int>(number);
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-class MatchingEngine {
- private:
-  std::vector<Order> orders_;
-
- public:
-  bool Cancel(OrderId id, unsigned long long owner) {
-    auto order = std::find_if(
-        orders_.begin(), orders_.end(), [id, owner](const Order& candidate) {
-          return candidate.id == id && candidate.owner == owner;
-        });
-    if (order == orders_.end()) return false;
-    orders_.erase(order);
-    return true;
-  }
-
-  std::vector<Execution> Add(Order incoming) {
-    std::vector<Execution> executions;
-    for (auto resting = orders_.begin();
-         resting != orders_.end() && incoming.remaining > 0;) {
-      bool matches = resting->instrument == incoming.instrument &&
-                     resting->price == incoming.price &&
-                     resting->type != incoming.type;
-      if (!matches) {
-        ++resting;
-        continue;
-      }
-      Quantity quantity = std::min(incoming.remaining, resting->remaining);
-      incoming.remaining -= quantity;
-      resting->remaining -= quantity;
-      executions.push_back({incoming.owner, incoming.type, incoming.instrument,
-                            quantity, incoming.price, true});
-      executions.push_back({resting->owner, resting->type, resting->instrument,
-                            quantity, resting->price, false});
-      if (resting->remaining == 0)
-        resting = orders_.erase(resting);
-      else
-        ++resting;
-    }
-    if (incoming.remaining > 0) orders_.push_back(incoming);
-    return executions;
-  }
-};
-
 bool SendLine(int fd, const std::string& message) {
-  std::string line = message + "\n";
-  size_t sent = 0;
+  const std::string line = message + "\n";
+  std::size_t sent = 0;
   while (sent < line.size()) {
     ssize_t count = send(fd, line.data() + sent, line.size() - sent, 0);
     if (count < 0) {
       if (errno == EINTR) continue;
       return false;
     }
-    sent += static_cast<size_t>(count);
+    if (count == 0) return false;
+    sent += static_cast<std::size_t>(count);
   }
   return true;
 }
 
-void handle_sigint([[maybe_unused]] int sig) {
-  std::cout << "\nShutting down exchange server...\n";
-  if (server_fd >= 0) close(server_fd);
-  exit(0);
+void RegisterRead(int fd) {
+  struct kevent change;
+  EV_SET(&change, fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+  if (kevent(eventQueue, &change, 1, nullptr, 0, nullptr) < 0)
+    perror("kevent add");
 }
 
-int main() {
-  signal(SIGINT, handle_sigint);
+void RemoveRead(int fd) {
+  struct kevent change;
+  EV_SET(&change, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+  if (kevent(eventQueue, &change, 1, nullptr, 0, nullptr) < 0 &&
+      errno != ENOENT && errno != EBADF)
+    perror("kevent remove");
+}
+
+void HandleInterrupt([[maybe_unused]] int signalNumber) {
+  if (eventQueue >= 0) close(eventQueue);
+  if (serverFd >= 0) close(serverFd);
+  std::_Exit(0);
+}
+
+void NotifyExecutions(const std::vector<Execution>& executions,
+                      const std::unordered_map<int, ConnectedClient>& clients) {
+  for (const Execution& execution : executions) {
+    for (const auto& entry : clients) {
+      if (entry.second.id != execution.ownerId_) continue;
+      const std::string side = execution.side_ == Side::BUY ? "BOUGHT" : "SOLD";
+      SendLine(entry.first, side + " " + InstrumentName(execution.instrument_) +
+                                " " + std::to_string(execution.quantity_) +
+                                " " + std::to_string(execution.price_));
+      break;
+    }
+
+    if (!execution.notifyMarket_) continue;
+    for (const auto& entry : clients) {
+      const ConnectedClient& client = entry.second;
+      if (client.role == ClientRole::MARKET_DATA &&
+          client.subscriptions.find(execution.instrument_) !=
+              client.subscriptions.end()) {
+        SendLine(entry.first, "TRADE " + InstrumentName(execution.instrument_) +
+                                  " " + std::to_string(execution.quantity_) +
+                                  " " + std::to_string(execution.price_));
+      }
+    }
+  }
+}
+
+bool ExecuteCommand(
+    int fd, const Command& command, ConnectedClient& client,
+    const std::unordered_map<int, ConnectedClient>& clients,
+    MatchingEngine& engine, OrderId& nextOrderId) {
+  if (command.type == CommandType::INVALID) {
+    SendLine(fd, "ERROR " + command.error);
+  } else if (command.type == CommandType::QUIT) {
+    SendLine(fd, "OK");
+    return false;
+  } else if (command.type == CommandType::LOGIN) {
+    bool usernameInUse = false;
+    for (const auto& entry : clients)
+      usernameInUse |= entry.second.username == command.username;
+    if (client.role != ClientRole::UNKNOWN || usernameInUse)
+      SendLine(fd, "ERROR invalid or duplicate LOGIN");
+    else {
+      client.role = ClientRole::TRADER;
+      client.username = command.username;
+      SendLine(fd, "OK");
+    }
+  } else if (command.type == CommandType::SUBSCRIBE ||
+             command.type == CommandType::UNSUBSCRIBE) {
+    if (client.role == ClientRole::TRADER) {
+      SendLine(fd, "ERROR command not permitted");
+    } else {
+      client.role = ClientRole::MARKET_DATA;
+      if (command.type == CommandType::SUBSCRIBE)
+        client.subscriptions.insert(command.instrument);
+      else
+        client.subscriptions.erase(command.instrument);
+      SendLine(fd, "OK");
+    }
+  } else if (command.type == CommandType::BUY ||
+             command.type == CommandType::SELL) {
+    if (client.role != ClientRole::TRADER) {
+      SendLine(fd, "ERROR LOGIN as a trader first");
+    } else if (nextOrderId > static_cast<OrderId>(INT_MAX)) {
+      SendLine(fd, "ERROR order id limit reached");
+    } else {
+      Side side = command.type == CommandType::BUY ? Side::BUY : Side::SELL;
+      auto order = std::make_shared<Order>(nextOrderId++, command.instrument,
+                                           client.id, side, command.price,
+                                           command.quantity);
+      SendLine(fd,
+               "ORDER_ACCEPTED " + std::to_string(order->GetOrderId()));
+      NotifyExecutions(engine.AddOrder(std::move(order)), clients);
+    }
+  } else if (command.type == CommandType::CANCEL) {
+    if (client.role != ClientRole::TRADER ||
+        !engine.CancelOrder(command.orderId, client.id))
+      SendLine(fd, "ERROR cannot cancel order");
+    else
+      SendLine(fd, "ORDER_CANCELLED " + std::to_string(command.orderId));
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+  if (argc != 3) {
+    std::cerr << "Usage: " << argv[0] << " <ip> <port>\n";
+    return 1;
+  }
+
+  Port port;
+  in_addr bindAddress{};
+  if (!ParsePort(argv[2], port) ||
+      inet_pton(AF_INET, argv[1], &bindAddress) != 1) {
+    std::cerr << "Invalid IPv4 address or port.\n";
+    return 1;
+  }
+
+  signal(SIGINT, HandleInterrupt);
   signal(SIGPIPE, SIG_IGN);
-  server_fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (server_fd < 0) {
+
+  serverFd = socket(AF_INET, SOCK_STREAM, 0);
+  if (serverFd < 0) {
     perror("socket");
     return 1;
   }
-  int opt = 1;
-  setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  int reuseAddress = 1;
+  setsockopt(serverFd, SOL_SOCKET, SO_REUSEADDR, &reuseAddress,
+             sizeof(reuseAddress));
   sockaddr_in address{};
   address.sin_family = AF_INET;
-  address.sin_addr.s_addr = INADDR_ANY;
-  address.sin_port = htons(9000);
-  if (bind(server_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) <
+  address.sin_addr = bindAddress;
+  address.sin_port = htons(port);
+  if (bind(serverFd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) <
           0 ||
-      listen(server_fd, SOMAXCONN) < 0) {
+      listen(serverFd, SOMAXCONN) < 0) {
     perror("bind/listen");
-    close(server_fd);
+    close(serverFd);
     return 1;
   }
-  std::cout << "Exchange Server listening on port 9000 ...\n";
 
-  std::vector<pollfd> fds{{server_fd, POLLIN, 0}};
-  std::unordered_map<int, Client> clients;
+  eventQueue = kqueue();
+  if (eventQueue < 0) {
+    perror("kqueue");
+    close(serverFd);
+    return 1;
+  }
+  RegisterRead(serverFd);
+  std::cout << "Exchange Server v3 listening on " << argv[1] << ":" << port
+            << " ...\n";
+
+  std::unordered_map<int, ConnectedClient> clients;
   MatchingEngine engine;
+  ClientId nextClientId = 0;
   OrderId nextOrderId = 0;
-  unsigned long long nextClientId = 0;
+  struct kevent events[64];
 
-  auto disconnect = [&](size_t index) {
-    int fd = fds[index].fd;
+  auto disconnect = [&](int fd) {
+    RemoveRead(fd);
     close(fd);
     clients.erase(fd);
-    fds.erase(fds.begin() + static_cast<long>(index));
-    std::cout << "Client disconnected.\n";
   };
 
   while (true) {
-    if (poll(fds.data(), fds.size(), -1) < 0) {
+    int eventCount = kevent(eventQueue, nullptr, 0, events, 64, nullptr);
+    if (eventCount < 0) {
       if (errno == EINTR) continue;
-      perror("poll");
+      perror("kevent wait");
       break;
     }
-    for (size_t i = 0; i < fds.size(); ++i) {
-      if (fds[i].revents == 0) continue;
-      if (fds[i].fd == server_fd) {
-        int clientFd = accept(server_fd, nullptr, nullptr);
+
+    for (int index = 0; index < eventCount; ++index) {
+      int fd = static_cast<int>(events[index].ident);
+      if (events[index].flags & EV_ERROR) {
+        if (fd != serverFd) disconnect(fd);
+        continue;
+      }
+      if (fd == serverFd) {
+        int clientFd = accept(serverFd, nullptr, nullptr);
         if (clientFd >= 0) {
-          fds.push_back({clientFd, POLLIN, 0});
-          Client newClient;
-          newClient.id = nextClientId++;
-          clients.emplace(clientFd, std::move(newClient));
-          std::cout << "New Client Connected.\n";
+          clients.emplace(clientFd, ConnectedClient{nextClientId++});
+          RegisterRead(clientFd);
         }
         continue;
       }
-      int fd = fds[i].fd;
-      if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        disconnect(i--);
-        continue;
-      }
+      if (clients.find(fd) == clients.end()) continue;
+
       char buffer[4096];
       ssize_t bytes = read(fd, buffer, sizeof(buffer));
       if (bytes <= 0) {
-        disconnect(i--);
+        disconnect(fd);
         continue;
       }
-      Client& client = clients.at(fd);
-      client.input.append(buffer, static_cast<size_t>(bytes));
-      size_t newline;
-      while ((newline = client.input.find('\n')) != std::string::npos) {
-        std::string message = client.input.substr(0, newline);
-        client.input.erase(0, newline + 1);
-        if (!message.empty() && message.back() == '\r') message.pop_back();
-        std::istringstream request(message);
-        std::string command;
-        request >> command;
-        bool quit = false;
 
-        if (command == "QUIT") {
-          SendLine(fd, "OK");
-          quit = true;
-        } else if (command == "LOGIN") {
-          std::string username, extra;
-          request >> username >> extra;
-          bool used = false;
-          for (const auto& entry : clients)
-            used |= entry.second.username == username;
-          if (client.role != ClientRole::UNKNOWN || username.empty() ||
-              !extra.empty() || used)
-            SendLine(fd, "ERROR invalid or duplicate LOGIN");
-          else {
-            client.role = ClientRole::TRADER;
-            client.username = username;
-            SendLine(fd, "OK");
-          }
-        } else if (command == "SUBSCRIBE" || command == "UNSUBSCRIBE") {
-          std::string instrumentText, extra;
-          Instrument instrument;
-          request >> instrumentText >> extra;
-          if (client.role == ClientRole::TRADER)
-            SendLine(fd, "ERROR command not permitted");
-          else if (!ParseInstrument(instrumentText, instrument) ||
-                   !extra.empty())
-            SendLine(fd, "ERROR invalid instrument");
-          else {
-            client.role = ClientRole::MARKET_DATA;
-            if (command == "SUBSCRIBE")
-              client.subscriptions.insert(instrument);
-            else
-              client.subscriptions.erase(instrument);
-            SendLine(fd, "OK");
-          }
-        } else if (command == "BUY" || command == "SELL") {
-          std::string instrumentText, quantityText, priceText, extra;
-          Instrument instrument;
-          unsigned int quantity, price;
-          request >> instrumentText >> quantityText >> priceText >> extra;
-          if (client.role != ClientRole::TRADER)
-            SendLine(fd, "ERROR LOGIN as a trader first");
-          else if (!ParseInstrument(instrumentText, instrument) ||
-                   !ParseNumber(quantityText, 1,
-                                std::numeric_limits<int>::max(), quantity) ||
-                   !ParseNumber(priceText, 1, std::numeric_limits<int>::max(),
-                                price) ||
-                   !extra.empty())
-            SendLine(fd, "ERROR invalid order");
-          else {
-            Order order{nextOrderId++,
-                        client.id,
-                        instrument,
-                        quantity,
-                        price,
-                        command == "BUY" ? OrderType::BUY : OrderType::SELL};
-            SendLine(fd, "ORDER_ACCEPTED " + std::to_string(order.id));
-            for (const Execution& execution : engine.Add(order)) {
-              std::string side =
-                  execution.type == OrderType::BUY ? "BOUGHT" : "SOLD";
-              for (const auto& entry : clients) {
-                if (entry.second.id != execution.owner) continue;
-                SendLine(entry.first,
-                         side + " " + InstrumentName(execution.instrument) +
-                             " " + std::to_string(execution.quantity) + " " +
-                             std::to_string(execution.price));
-                break;
-              }
-              if (execution.notifyMarket)
-                for (const auto& entry : clients)
-                  if (entry.second.role == ClientRole::MARKET_DATA &&
-                      entry.second.subscriptions.count(execution.instrument))
-                    SendLine(entry.first,
-                             "TRADE " + InstrumentName(execution.instrument) +
-                                 " " + std::to_string(execution.quantity) +
-                                 " " + std::to_string(execution.price));
-            }
-          }
-        } else if (command == "CANCEL") {
-          std::string orderText, extra;
-          unsigned int orderId;
-          request >> orderText >> extra;
-          if (client.role != ClientRole::TRADER ||
-              !ParseNumber(orderText, 0, std::numeric_limits<int>::max(),
-                           orderId) ||
-              !extra.empty() || !engine.Cancel(orderId, client.id))
-            SendLine(fd, "ERROR cannot cancel order");
-          else
-            SendLine(fd, "ORDER_CANCELLED " + std::to_string(orderId));
-        } else {
-          SendLine(fd, "ERROR unknown or malformed command");
-        }
-        if (quit) {
-          disconnect(i);
-          --i;
+      clients.at(fd).input.append(buffer, static_cast<std::size_t>(bytes));
+      while (clients.find(fd) != clients.end()) {
+        ConnectedClient& client = clients.at(fd);
+        std::size_t newline = client.input.find('\n');
+        if (newline == std::string::npos) break;
+        std::string line = client.input.substr(0, newline);
+        client.input.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        Command command = ParseCommand(line);
+        bool keepConnection =
+            ExecuteCommand(fd, command, client, clients, engine, nextOrderId);
+        if (!keepConnection) {
+          disconnect(fd);
           break;
         }
       }
     }
   }
-  close(server_fd);
+
+  close(eventQueue);
+  close(serverFd);
   return 0;
 }

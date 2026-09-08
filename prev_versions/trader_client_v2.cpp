@@ -9,7 +9,32 @@
 #include <iostream>
 #include <string>
 
-int main() {
+bool ParsePort(const char* text, unsigned short& port) {
+  try {
+    size_t position = 0;
+    unsigned long value = std::stoul(text, &position);
+    if (position != std::string(text).size() || value == 0 || value > 65535)
+      return false;
+    port = static_cast<unsigned short>(value);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+int main(int argc, char* argv[]) {
+  if (argc != 3) {
+    std::cerr << "Usage: " << argv[0] << " <server_ip> <port>\n";
+    return 1;
+  }
+  unsigned short port;
+  in_addr serverAddress{};
+  if (!ParsePort(argv[2], port) ||
+      inet_pton(AF_INET, argv[1], &serverAddress) != 1) {
+    std::cerr << "Invalid IPv4 address or port.\n";
+    return 1;
+  }
+
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0) {
     perror("socket");
@@ -17,8 +42,8 @@ int main() {
   }
   sockaddr_in server{};
   server.sin_family = AF_INET;
-  server.sin_port = htons(9000);
-  inet_pton(AF_INET, "127.0.0.1", &server.sin_addr);
+  server.sin_port = htons(port);
+  server.sin_addr = serverAddress;
   if (connect(sock, reinterpret_cast<sockaddr*>(&server), sizeof(server)) < 0) {
     perror("connect");
     close(sock);

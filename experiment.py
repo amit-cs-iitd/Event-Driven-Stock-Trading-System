@@ -396,7 +396,7 @@ def experiment_1() -> None:
     client = None
 
     try:
-        client = connect_client("Experiment client")
+        client = coJnnect_client("Experiment client")
 
         print()
         print("The client connection is now established and idle.")

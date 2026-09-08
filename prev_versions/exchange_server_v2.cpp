@@ -1,7 +1,8 @@
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/event.h>
 #include <sys/socket.h>
-#include <unistd.h>
+#include <unistd.h>  // provides access to the POSIX api
 
 #include <algorithm>
 #include <cerrno>
@@ -25,7 +26,7 @@ enum class ClientRole { UNKNOWN, TRADER, MARKET_DATA };
 
 struct Order {
   OrderId id;
-  int owner;
+  unsigned long long owner;
   Instrument instrument;
   Quantity remaining;
   Price price;
@@ -33,7 +34,7 @@ struct Order {
 };
 
 struct Execution {
-  int owner;
+  unsigned long long owner;
   OrderType type;
   Instrument instrument;
   Quantity quantity;
@@ -42,14 +43,17 @@ struct Execution {
 };
 
 struct Client {
+  unsigned long long id;
   ClientRole role = ClientRole::UNKNOWN;
   std::string username;
   std::string input;
   std::set<Instrument> subscriptions;
 };
 
+///
 int server_fd = -1;
 int event_queue = -1;
+//
 
 std::string InstrumentName(Instrument instrument) {
   return instrument == Instrument::JNST ? "JNST" : "IMCT";
@@ -86,7 +90,7 @@ class MatchingEngine {
   std::vector<Order> orders_;
 
  public:
-  bool Cancel(OrderId id, int owner) {
+  bool Cancel(OrderId id, unsigned long long owner) {
     auto order = std::find_if(
         orders_.begin(), orders_.end(), [id, owner](const Order& candidate) {
           return candidate.id == id && candidate.owner == owner;
@@ -124,6 +128,7 @@ class MatchingEngine {
   }
 };
 
+//
 bool SendLine(int fd, const std::string& message) {
   std::string line = message + "\n";
   size_t sent = 0;
@@ -158,7 +163,32 @@ void handle_sigint([[maybe_unused]] int sig) {
   exit(0);
 }
 
-int main() {
+bool ParsePort(const char* text, unsigned short& port) {
+  try {
+    size_t position = 0;
+    unsigned long value = std::stoul(text, &position);
+    if (position != std::string(text).size() || value == 0 || value > 65535)
+      return false;
+    port = static_cast<unsigned short>(value);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+int main(int argc, char* argv[]) {
+  if (argc != 3) {
+    std::cerr << "Usage: " << argv[0] << " <ip> <port>\n";
+    return 1;
+  }
+  unsigned short port;
+  in_addr bindAddress{};
+  if (!ParsePort(argv[2], port) ||
+      inet_pton(AF_INET, argv[1], &bindAddress) != 1) {
+    std::cerr << "Invalid IPv4 address or port.\n";
+    return 1;
+  }
+
   signal(SIGINT, handle_sigint);
   signal(SIGPIPE, SIG_IGN);
   server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -170,8 +200,8 @@ int main() {
   setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   sockaddr_in address{};
   address.sin_family = AF_INET;
-  address.sin_addr.s_addr = INADDR_ANY;
-  address.sin_port = htons(9000);
+  address.sin_addr = bindAddress;
+  address.sin_port = htons(port);
   if (bind(server_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) <
           0 ||
       listen(server_fd, SOMAXCONN) < 0) {
@@ -187,11 +217,13 @@ int main() {
     return 1;
   }
   RegisterRead(server_fd);
-  std::cout << "Exchange Server v2 listening on port 9000 ...\n";
+  std::cout << "Exchange Server v2 listening on " << argv[1] << ":" << port
+            << " ...\n";
 
   std::unordered_map<int, Client> clients;
   MatchingEngine engine;
   OrderId nextOrderId = 0;
+  unsigned long long nextClientId = 0;
   struct kevent events[64];
 
   auto disconnect = [&](int fd) {
@@ -217,7 +249,9 @@ int main() {
       if (fd == server_fd) {
         int clientFd = accept(server_fd, nullptr, nullptr);
         if (clientFd >= 0) {
-          clients.emplace(clientFd, Client{});
+          Client newClient;
+          newClient.id = nextClientId++;
+          clients.emplace(clientFd, std::move(newClient));
           RegisterRead(clientFd);
           std::cout << "New Client Connected.\n";
         }
@@ -292,7 +326,7 @@ int main() {
             SendLine(fd, "ERROR invalid order");
           else {
             Order order{nextOrderId++,
-                        fd,
+                        client.id,
                         instrument,
                         quantity,
                         price,
@@ -301,11 +335,14 @@ int main() {
             for (const Execution& execution : engine.Add(order)) {
               std::string side =
                   execution.type == OrderType::BUY ? "BOUGHT" : "SOLD";
-              if (clients.count(execution.owner))
-                SendLine(execution.owner,
+              for (const auto& entry : clients) {
+                if (entry.second.id != execution.owner) continue;
+                SendLine(entry.first,
                          side + " " + InstrumentName(execution.instrument) +
                              " " + std::to_string(execution.quantity) + " " +
                              std::to_string(execution.price));
+                break;
+              }
               if (execution.notifyMarket)
                 for (const auto& entry : clients)
                   if (entry.second.role == ClientRole::MARKET_DATA &&
@@ -323,7 +360,7 @@ int main() {
           if (client.role != ClientRole::TRADER ||
               !ParseNumber(orderText, 0, std::numeric_limits<int>::max(),
                            orderId) ||
-              !extra.empty() || !engine.Cancel(orderId, fd))
+              !extra.empty() || !engine.Cancel(orderId, client.id))
             SendLine(fd, "ERROR cannot cancel order");
           else
             SendLine(fd, "ORDER_CANCELLED " + std::to_string(orderId));

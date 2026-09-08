@@ -1,71 +1,75 @@
-// trader_client.cpp
-
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <iostream>
 #include <string>
 
-int main() {
-  // setup
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in serv_addr{};  // initialization
-  serv_addr.sin_family = AF_INET;
-  serv_addr.sin_port = htons(9000);
-  inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr);
-  // verify
-  if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
-    std::cerr << "Connection Failed.\n";
+#include "includes/port.h"
+
+int main(int argc, char* argv[]) {
+  if (argc != 3) {
+    std::cerr << "Usage: " << argv[0] << " <server_ip> <port>\n";
+    return 1;
+  }
+  Port port;
+  in_addr serverAddress{};
+  if (!ParsePort(argv[2], port) ||
+      inet_pton(AF_INET, argv[1], &serverAddress) != 1) {
+    std::cerr << "Invalid IPv4 address or port.\n";
     return 1;
   }
 
-  // io multiplexing
-  pollfd pfds[2];
-  pfds[0].fd = STDIN_FILENO;
-  pfds[0].events = POLLIN;
-  pfds[1].fd = sock;
-  pfds[1].events = POLLIN;
+  int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+  if (socketFd < 0) {
+    perror("socket");
+    return 1;
+  }
+  sockaddr_in server{};
+  server.sin_family = AF_INET;
+  server.sin_port = htons(port);
+  server.sin_addr = serverAddress;
+  if (connect(socketFd, reinterpret_cast<sockaddr*>(&server), sizeof(server)) <
+      0) {
+    perror("connect");
+    close(socketFd);
+    return 1;
+  }
 
+  pollfd descriptors[2]{{STDIN_FILENO, POLLIN, 0}, {socketFd, POLLIN, 0}};
   std::string incoming;
   while (true) {
-    if (poll(pfds, 2, -1) < 0) {
+    if (poll(descriptors, 2, -1) < 0) {
+      if (errno == EINTR) continue;
       perror("poll");
       break;
     }
-    if (pfds[0].revents & POLLIN) {
-      std::string input;
-      if (!std::getline(std::cin, input)) {
-        shutdown(sock, SHUT_WR);
-        pfds[0].fd = -1;
-        pfds[0].events = 0;
+    if (descriptors[0].revents & POLLIN) {
+      std::string line;
+      if (!std::getline(std::cin, line)) {
+        shutdown(socketFd, SHUT_WR);
+        descriptors[0].fd = -1;
+        descriptors[0].events = 0;
       } else {
-        input += '\n';
-        if (send(sock, input.c_str(), input.length(), 0) < 0) {
-          std::cerr << "Failed to send request.\n";
-          break;
-        }
+        line += '\n';
+        if (send(socketFd, line.data(), line.size(), 0) < 0) break;
       }
     }
-    if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
       char buffer[4096];
-      ssize_t bytes = read(sock, buffer, sizeof(buffer));
-      if (bytes <= 0) {
-        std::cout << "Server closed connection.\n";
-        break;
-      }
-      incoming.append(buffer, static_cast<size_t>(bytes));
-      size_t newline;
+      ssize_t bytes = read(socketFd, buffer, sizeof(buffer));
+      if (bytes <= 0) break;
+      incoming.append(buffer, static_cast<std::size_t>(bytes));
+      std::size_t newline;
       while ((newline = incoming.find('\n')) != std::string::npos) {
-        std::string response = incoming.substr(0, newline);
+        std::cout << "Server says: " << incoming.substr(0, newline) << '\n';
         incoming.erase(0, newline + 1);
-        if (!response.empty() && response.back() == '\r') response.pop_back();
-        std::cout << "Server says: " << response << "\n";
       }
     }
   }
-  close(sock);
+  close(socketFd);
   return 0;
 }
