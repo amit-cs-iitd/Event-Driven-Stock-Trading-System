@@ -6,13 +6,15 @@ The server uses the FreeBSD `kqueue` API to handle multiple connections in one e
 
 ## Requirements
 
-The intended environment is the FreeBSD VM used for the assignment.
+The intended environment is the FreeBSD VM used for the assignment. The
+implementation is written in C++17 and uses the FreeBSD POSIX socket API and
+`kqueue()`.
 
 You will need:
 
 - A C++17 compiler (`clang++` or `g++`)
 - CMake 3.10 or newer
-- FreeBSD socket and `kqueue` support
+- FreeBSD, because the server and connection generator use `kqueue()`
 
 ## Build
 
@@ -32,6 +34,9 @@ The build produces:
 
 The server and clients use direct POSIX TCP sockets. No external networking library is required.
 
+The launcher scripts are executable, use `exec`, and pass all arguments to the
+corresponding compiled program. Build the project before using the launchers.
+
 ## Start the server
 
 Using the launcher:
@@ -40,7 +45,8 @@ Using the launcher:
 ./server/run-server
 ```
 
-This listens on `127.0.0.1:8080` by default. A custom address and port can be supplied:
+This listens on `127.0.0.1:5000` by default and keeps running until interrupted.
+A custom address and port can be supplied:
 
 ```sh
 ./server/run-server 127.0.0.1 5000
@@ -65,8 +71,12 @@ In another terminal:
 Or specify the server address and port:
 
 ```sh
-./client/run-trader 127.0.0.1 8080
+./client/run-trader 127.0.0.1 5000
 ```
+
+The launcher accepts either no arguments or exactly two arguments:
+`<server_ip> <port>`. It does not accept a username as a command-line
+argument. Enter the username through the interactive protocol instead.
 
 After connecting, enter protocol commands such as:
 
@@ -90,8 +100,12 @@ In another terminal:
 Or:
 
 ```sh
-./client/run-market-data 127.0.0.1 8080
+./client/run-market-data 127.0.0.1 5000
 ```
+
+The launcher accepts either no arguments or exactly two arguments:
+`<server_ip> <port>`. It does not accept an instrument as a command-line
+argument. Enter subscriptions through the interactive protocol instead.
 
 Subscribe to an instrument by entering:
 
@@ -112,38 +126,12 @@ program
 program <ip> <port>
 ```
 
-With no arguments, they use `127.0.0.1:8080`. Any other argument count is rejected. Ports must be in the range `1-65535`, and addresses must be valid IPv4 addresses.
+With no arguments, they use `127.0.0.1:5000`. Any other argument count is
+rejected. Ports must be in the range `1-65535`, and addresses must be valid
+IPv4 addresses. Trader usernames and market-data subscriptions are protocol
+commands entered after connection, not launcher arguments.
 
-## Scalability experiment
 
-`idle_connection_generator` creates TCP connections without sending application-level data and holds them open until interrupted:
-
-```sh
-ulimit -n 100000
-./build/idle_connection_generator 127.0.0.1 8080 10000
-```
-
-The generator also accepts optional source IPv4 addresses for experiments that use multiple local addresses:
-
-```sh
-./build/idle_connection_generator 127.0.0.1 8080 70000 \
-    127.0.0.1 127.0.0.2 127.0.0.3 127.0.0.4 127.0.0.5
-```
-
-To run Experiments 1-8 sequentially and collect timestamped outputs, packet
-captures, process-state snapshots, and ktrace output in separate directories:
-
-```sh
-./run_all_experiments.sh
-```
-
-The script runs the harness one experiment at a time. It starts `tcpdump` and
-an automatic server-state watcher before each run, and uses inherited `ktrace`
-so no manual server PID entry is needed during fast phases. Results are stored
-under `observations/exp1` through `observations/exp8`. Run it only after
-stopping any separately running exchange server.
-
-These aliases must be configured on the FreeBSD loopback interface first. The actual connection limit depends on FreeBSD file-descriptor limits, TCP/socket resources, ephemeral ports, and available VM memory.
 
 ## Source layout
 
