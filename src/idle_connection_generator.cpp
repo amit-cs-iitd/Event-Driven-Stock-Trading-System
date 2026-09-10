@@ -7,9 +7,9 @@
 
 #include <cerrno>
 #include <csignal>
-#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -33,12 +33,52 @@ bool SetNonBlocking(int fd) {
   return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+bool RegisterConnect(int eventQueue, int socketFd) {
+  struct kevent change;
+  EV_SET(&change, socketFd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
+  return kevent(eventQueue, &change, 1, nullptr, 0, nullptr) == 0;
+}
+
+void ProcessCompletedConnections(int eventQueue,
+                                 std::unordered_set<int>& pending,
+                                 std::vector<int>& connected,
+                                 unsigned long& completed,
+                                 unsigned long& failed,
+                                 const timespec& timeout) {
+  struct kevent events[512];
+  int eventCount = kevent(eventQueue, nullptr, 0, events, 512, &timeout);
+  if (eventCount < 0) {
+    if (errno == EINTR) return;
+    perror("kevent");
+    stopRequested = 1;
+    return;
+  }
+
+  for (int index = 0; index < eventCount; ++index) {
+    int socketFd = static_cast<int>(events[index].ident);
+    if (pending.erase(socketFd) == 0) continue;
+
+    int socketError = 0;
+    socklen_t errorLength = sizeof(socketError);
+    bool valid = getsockopt(socketFd, SOL_SOCKET, SO_ERROR, &socketError,
+                            &errorLength) == 0 &&
+                 socketError == 0 && !(events[index].flags & EV_ERROR);
+    if (valid) {
+      connected.push_back(socketFd);
+      ++completed;
+    } else {
+      close(socketFd);
+      ++failed;
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc != 4) {
+  if (argc < 4) {
     std::cerr << "Usage: " << argv[0]
-              << " <server_ip> <port> <connection_count>\n";
+              << " <server_ip> <port> <connection_count> [source_ip ...]\n";
     return 1;
   }
 
@@ -53,8 +93,18 @@ int main(int argc, char* argv[]) {
 
   in_addr serverAddress{};
   if (inet_pton(AF_INET, argv[1], &serverAddress) != 1) {
-    std::cerr << "Invalid IPv4 address.\n";
+    std::cerr << "Invalid server IPv4 address.\n";
     return 1;
+  }
+
+  std::vector<in_addr> sourceAddresses;
+  for (int argument = 4; argument < argc; ++argument) {
+    in_addr sourceAddress{};
+    if (inet_pton(AF_INET, argv[argument], &sourceAddress) != 1) {
+      std::cerr << "Invalid source IPv4 address: " << argv[argument] << "\n";
+      return 1;
+    }
+    sourceAddresses.push_back(sourceAddress);
   }
 
   signal(SIGINT, HandleSignal);
@@ -67,10 +117,9 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  std::vector<int> sockets;
-  sockets.reserve(requestedConnections);
-  std::vector<int> pending;
-  pending.reserve(requestedConnections);
+  std::vector<int> connected;
+  connected.reserve(requestedConnections);
+  std::unordered_set<int> pending;
 
   sockaddr_in server{};
   server.sin_family = AF_INET;
@@ -79,64 +128,60 @@ int main(int argc, char* argv[]) {
 
   unsigned long completed = 0;
   unsigned long failed = 0;
-  for (unsigned long index = 0; index < requestedConnections && !stopRequested;
-       ++index) {
-    int socketFd = socket(AF_INET, SOCK_STREAM, 0);
-    if (socketFd < 0 || !SetNonBlocking(socketFd)) {
-      ++failed;
-      if (socketFd >= 0) close(socketFd);
-      continue;
-    }
+  unsigned long attempted = 0;
+  constexpr std::size_t BatchSize = 1024;
 
-    int result =
-        connect(socketFd, reinterpret_cast<sockaddr*>(&server), sizeof(server));
-    if (result == 0) {
-      sockets.push_back(socketFd);
-      ++completed;
-      continue;
-    }
-    if (errno != EINPROGRESS) {
-      ++failed;
-      close(socketFd);
-      continue;
-    }
-
-    struct kevent change;
-    EV_SET(&change, socketFd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, nullptr);
-    if (kevent(eventQueue, &change, 1, nullptr, 0, nullptr) < 0) {
-      ++failed;
-      close(socketFd);
-      continue;
-    }
-    pending.push_back(socketFd);
-
-    struct kevent events[128];
-    int eventCount = kevent(eventQueue, nullptr, 0, events, 128, nullptr);
-    if (eventCount < 0 && errno != EINTR) {
-      perror("kevent");
-      stopRequested = 1;
-      break;
-    }
-    for (int eventIndex = 0; eventIndex < eventCount; ++eventIndex) {
-      int readyFd = static_cast<int>(events[eventIndex].ident);
-      int error = 0;
-      socklen_t errorLength = sizeof(error);
-      getsockopt(readyFd, SOL_SOCKET, SO_ERROR, &error, &errorLength);
-      if (error == 0 && !(events[eventIndex].flags & EV_ERROR)) {
-        sockets.push_back(readyFd);
-        ++completed;
-      } else {
-        close(readyFd);
+  while (attempted < requestedConnections && !stopRequested) {
+    std::size_t batchCount = 0;
+    while (attempted < requestedConnections && batchCount < BatchSize &&
+           !stopRequested) {
+      int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+      ++attempted;
+      ++batchCount;
+      if (socketFd < 0 || !SetNonBlocking(socketFd)) {
         ++failed;
+        if (socketFd >= 0) close(socketFd);
+        continue;
       }
-      for (auto iterator = pending.begin(); iterator != pending.end();
-           ++iterator) {
-        if (*iterator == readyFd) {
-          pending.erase(iterator);
-          break;
+
+      if (!sourceAddresses.empty()) {
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr =
+            sourceAddresses[(attempted - 1) % sourceAddresses.size()];
+        local.sin_port = htons(0);
+        if (bind(socketFd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) <
+            0) {
+          ++failed;
+          close(socketFd);
+          continue;
         }
       }
+
+      int result = connect(socketFd, reinterpret_cast<sockaddr*>(&server),
+                           sizeof(server));
+      if (result == 0) {
+        connected.push_back(socketFd);
+        ++completed;
+        continue;
+      }
+      if (errno != EINPROGRESS || !RegisterConnect(eventQueue, socketFd)) {
+        ++failed;
+        close(socketFd);
+        continue;
+      }
+      pending.insert(socketFd);
     }
+
+    timespec timeout{0, 0};
+    ProcessCompletedConnections(eventQueue, pending, connected, completed,
+                                failed, timeout);
+  }
+
+  while (!pending.empty() && !stopRequested) {
+    timespec timeout{0, 100000000};
+    ProcessCompletedConnections(eventQueue, pending, connected, completed,
+                                failed, timeout);
   }
 
   for (int socketFd : pending) {
@@ -152,7 +197,7 @@ int main(int argc, char* argv[]) {
 
   while (!stopRequested) pause();
 
-  for (int socketFd : sockets) close(socketFd);
+  for (int socketFd : connected) close(socketFd);
   close(eventQueue);
   std::cout << "Closed idle connections.\n";
   return completed == requestedConnections ? 0 : 2;

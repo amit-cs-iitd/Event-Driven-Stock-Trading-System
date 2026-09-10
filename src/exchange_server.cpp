@@ -67,6 +67,8 @@ void RemoveRead(int fd) {
 }
 
 void HandleInterrupt([[maybe_unused]] int signalNumber) {
+  constexpr char shutdownMessage[] = "\nShutting down exchange server...\n";
+  write(STDOUT_FILENO, shutdownMessage, sizeof(shutdownMessage) - 1);
   if (eventQueue >= 0) close(eventQueue);
   if (serverFd >= 0) close(serverFd);
   std::_Exit(0);
