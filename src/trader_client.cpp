@@ -1,27 +1,53 @@
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <deque>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "includes/port.h"
 
 namespace {
 
-bool SendAll(int fd, const std::string& message) {
-  std::size_t sent = 0;
-  while (sent < message.size()) {
-    ssize_t count = send(fd, message.data() + sent, message.size() - sent, 0);
+bool SetNonBlocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+bool ValidateCommand(const std::string& line, std::string& error) {
+  std::istringstream input(line);
+  std::string command;
+  input >> command;
+  if (command == "SUBSCRIBE" || command == "UNSUBSCRIBE") {
+    error = "command not permitted for trader client: " + command;
+    return false;
+  }
+  if (command == "LOGIN" || command == "BUY" || command == "SELL" ||
+      command == "CANCEL" || command == "QUIT")
+    return true;
+  error = command.empty() ? "command cannot be empty"
+                          : "unknown trader command: " + command;
+  return false;
+}
+
+bool FlushOutput(int fd, std::deque<std::string>& output) {
+  while (!output.empty()) {
+    std::string& message = output.front();
+    ssize_t count = send(fd, message.data(), message.size(), 0);
     if (count < 0) {
       if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
       return false;
     }
     if (count == 0) return false;
-    sent += static_cast<std::size_t>(count);
+    message.erase(0, static_cast<std::size_t>(count));
+    if (message.empty()) output.pop_front();
   }
   return true;
 }
@@ -64,10 +90,17 @@ int main(int argc, char* argv[]) {
     close(socketFd);
     return 1;
   }
+  if (!SetNonBlocking(socketFd)) {
+    perror("fcntl");
+    close(socketFd);
+    return 1;
+  }
 
+  std::deque<std::string> output;
   pollfd descriptors[2]{{STDIN_FILENO, POLLIN, 0}, {socketFd, POLLIN, 0}};
   std::string incoming;
   while (true) {
+    descriptors[1].events = POLLIN | (output.empty() ? 0 : POLLOUT);
     if (poll(descriptors, 2, -1) < 0) {
       if (errno == EINTR) continue;
       perror("poll");
@@ -80,13 +113,22 @@ int main(int argc, char* argv[]) {
         descriptors[0].fd = -1;
         descriptors[0].events = 0;
       } else {
-        line += '\n';
-        if (!SendAll(socketFd, line)) break;
+        std::string error;
+        if (!ValidateCommand(line, error)) {
+          std::cerr << "ERROR " << error
+                    << ". Allowed trader commands: LOGIN, BUY, SELL, "
+                       "CANCEL, QUIT.\n";
+          continue;
+        }
+        output.push_back(line + '\n');
       }
     }
+    if (descriptors[1].revents & POLLOUT && !FlushOutput(socketFd, output))
+      break;
     if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
       char buffer[4096];
       ssize_t bytes = read(socketFd, buffer, sizeof(buffer));
+      if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
       if (bytes <= 0) break;
       incoming.append(buffer, static_cast<std::size_t>(bytes));
       std::size_t newline;

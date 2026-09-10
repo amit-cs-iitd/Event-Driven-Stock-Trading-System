@@ -19,6 +19,7 @@ volatile sig_atomic_t stopRequested = 0;
 void HandleSignal([[maybe_unused]] int signalNumber) { stopRequested = 1; }
 
 bool ParseUnsigned(const char* text, unsigned long& value) {
+  if (text == nullptr || text[0] == '-' || text[0] == '\0') return false;
   try {
     std::size_t position = 0;
     value = std::stoul(text, &position);
@@ -62,7 +63,8 @@ void ProcessCompletedConnections(int eventQueue,
     socklen_t errorLength = sizeof(socketError);
     bool valid = getsockopt(socketFd, SOL_SOCKET, SO_ERROR, &socketError,
                             &errorLength) == 0 &&
-                 socketError == 0 && !(events[index].flags & EV_ERROR);
+                 socketError == 0 &&
+                 !(events[index].flags & (EV_ERROR | EV_EOF));
     if (valid) {
       connected.push_back(socketFd);
       ++completed;
@@ -109,7 +111,6 @@ int main(int argc, char* argv[]) {
 
   signal(SIGINT, HandleSignal);
   signal(SIGTERM, HandleSignal);
-  signal(SIGPIPE, SIG_IGN);
 
   int eventQueue = kqueue();
   if (eventQueue < 0) {
