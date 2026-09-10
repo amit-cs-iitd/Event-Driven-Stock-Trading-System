@@ -93,7 +93,9 @@ int main(int argc, char* argv[]) {
         descriptors[0].events = 0;
       } else {
         if (!IsAllowedCommand(line)) {
-          std::cerr << "Allowed commands: SUBSCRIBE, UNSUBSCRIBE, QUIT\n";
+          std::cerr
+              << "Allowed commands: SUBSCRIBE <instrument>, UNSUBSCRIBE "
+                 "<instrument>, QUIT. {IMCT, JNST} are valid instruments.\n";
           continue;
         }
         line += '\n';

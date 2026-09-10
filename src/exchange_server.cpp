@@ -203,7 +203,7 @@ int main(int argc, char* argv[]) {
   const char* port_arg;
   if (argc == 1) {
     ip_arg = "127.0.0.1";
-    port_arg = "5000";
+    port_arg = "8080";
   } else if (argc == 3) {
     ip_arg = argv[1];
     port_arg = argv[2];
