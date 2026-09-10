@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/event.h>
 #include <sys/socket.h>
@@ -8,6 +9,7 @@
 #include <climits>
 #include <csignal>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -29,26 +31,18 @@ struct ConnectedClient {
   ClientRole role{ClientRole::UNKNOWN};
   std::string username;
   std::string input;
+  std::deque<std::string> output;
   std::set<Instrument> subscriptions;
+  bool closing{false};
 };
 
 std::string InstrumentName(Instrument instrument) {
   return instrument == Instrument::JNST ? "JNST" : "IMCT";
 }
 
-bool SendLine(int fd, const std::string& message) {
-  const std::string line = message + "\n";
-  std::size_t sent = 0;
-  while (sent < line.size()) {
-    ssize_t count = send(fd, line.data() + sent, line.size() - sent, 0);
-    if (count < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    if (count == 0) return false;
-    sent += static_cast<std::size_t>(count);
-  }
-  return true;
+bool SetNonBlocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 void RegisterRead(int fd) {
@@ -66,6 +60,46 @@ void RemoveRead(int fd) {
     perror("kevent remove");
 }
 
+void RegisterWrite(int fd) {
+  struct kevent change;
+  EV_SET(&change, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+  if (kevent(eventQueue, &change, 1, nullptr, 0, nullptr) < 0)
+    perror("kevent add write");
+}
+
+void RemoveWrite(int fd) {
+  struct kevent change;
+  EV_SET(&change, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+  if (kevent(eventQueue, &change, 1, nullptr, 0, nullptr) < 0 &&
+      errno != ENOENT && errno != EBADF)
+    perror("kevent remove write");
+}
+
+void QueueLine(int fd, const std::string& message,
+               std::unordered_map<int, ConnectedClient>& clients) {
+  auto client = clients.find(fd);
+  if (client == clients.end()) return;
+  client->second.output.push_back(message + "\n");
+  RegisterWrite(fd);
+}
+
+bool FlushClient(ConnectedClient& client, int fd) {
+  while (!client.output.empty()) {
+    std::string& line = client.output.front();
+    ssize_t count = send(fd, line.data(), line.size(), 0);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+      return false;
+    }
+    if (count == 0) return false;
+    line.erase(0, static_cast<std::size_t>(count));
+    if (line.empty()) client.output.pop_front();
+  }
+  RemoveWrite(fd);
+  return true;
+}
+
 void HandleInterrupt([[maybe_unused]] int signalNumber) {
   constexpr char shutdownMessage[] = "\nShutting down exchange server...\n";
   write(STDOUT_FILENO, shutdownMessage, sizeof(shutdownMessage) - 1);
@@ -75,14 +109,16 @@ void HandleInterrupt([[maybe_unused]] int signalNumber) {
 }
 
 void NotifyExecutions(const std::vector<Execution>& executions,
-                      const std::unordered_map<int, ConnectedClient>& clients) {
+                      std::unordered_map<int, ConnectedClient>& clients) {
   for (const Execution& execution : executions) {
     for (const auto& entry : clients) {
       if (entry.second.id != execution.ownerId_) continue;
       const std::string side = execution.side_ == Side::BUY ? "BOUGHT" : "SOLD";
-      SendLine(entry.first, side + " " + InstrumentName(execution.instrument_) +
-                                " " + std::to_string(execution.quantity_) +
-                                " " + std::to_string(execution.price_));
+      QueueLine(entry.first,
+                side + " " + InstrumentName(execution.instrument_) + " " +
+                    std::to_string(execution.quantity_) + " " +
+                    std::to_string(execution.price_),
+                clients);
       break;
     }
 
@@ -92,65 +128,70 @@ void NotifyExecutions(const std::vector<Execution>& executions,
       if (client.role == ClientRole::MARKET_DATA &&
           client.subscriptions.find(execution.instrument_) !=
               client.subscriptions.end()) {
-        SendLine(entry.first, "TRADE " + InstrumentName(execution.instrument_) +
-                                  " " + std::to_string(execution.quantity_) +
-                                  " " + std::to_string(execution.price_));
+        QueueLine(entry.first,
+                  "TRADE " + InstrumentName(execution.instrument_) + " " +
+                      std::to_string(execution.quantity_) + " " +
+                      std::to_string(execution.price_),
+                  clients);
       }
     }
   }
 }
 
 bool ExecuteCommand(int fd, const Command& command, ConnectedClient& client,
-                    const std::unordered_map<int, ConnectedClient>& clients,
+                    std::unordered_map<int, ConnectedClient>& clients,
                     MatchingEngine& engine, OrderId& nextOrderId) {
   if (command.type == CommandType::INVALID) {
-    SendLine(fd, "ERROR " + command.error);
+    QueueLine(fd, "ERROR " + command.error, clients);
   } else if (command.type == CommandType::QUIT) {
-    SendLine(fd, "OK");
-    return false;
+    QueueLine(fd, "OK", clients);
+    client.closing = true;
+    RemoveRead(fd);
   } else if (command.type == CommandType::LOGIN) {
     bool usernameInUse = false;
     for (const auto& entry : clients)
       usernameInUse |= entry.second.username == command.username;
     if (client.role != ClientRole::UNKNOWN || usernameInUse)
-      SendLine(fd, "ERROR invalid or duplicate LOGIN");
+      QueueLine(fd, "ERROR invalid or duplicate LOGIN", clients);
     else {
       client.role = ClientRole::TRADER;
       client.username = command.username;
-      SendLine(fd, "OK");
+      QueueLine(fd, "OK", clients);
     }
   } else if (command.type == CommandType::SUBSCRIBE ||
              command.type == CommandType::UNSUBSCRIBE) {
     if (client.role == ClientRole::TRADER) {
-      SendLine(fd, "ERROR command not permitted");
+      QueueLine(fd, "ERROR command not permitted", clients);
     } else {
       client.role = ClientRole::MARKET_DATA;
       if (command.type == CommandType::SUBSCRIBE)
         client.subscriptions.insert(command.instrument);
       else
         client.subscriptions.erase(command.instrument);
-      SendLine(fd, "OK");
+      QueueLine(fd, "OK", clients);
     }
   } else if (command.type == CommandType::BUY ||
              command.type == CommandType::SELL) {
     if (client.role != ClientRole::TRADER) {
-      SendLine(fd, "ERROR LOGIN as a trader first");
+      QueueLine(fd, "ERROR LOGIN as a trader first", clients);
     } else if (nextOrderId > static_cast<OrderId>(INT_MAX)) {
-      SendLine(fd, "ERROR order id limit reached");
+      QueueLine(fd, "ERROR order id limit reached", clients);
     } else {
       Side side = command.type == CommandType::BUY ? Side::BUY : Side::SELL;
       auto order =
           std::make_shared<Order>(nextOrderId++, command.instrument, client.id,
                                   side, command.price, command.quantity);
-      SendLine(fd, "ORDER_ACCEPTED " + std::to_string(order->GetOrderId()));
+      QueueLine(fd, "ORDER_ACCEPTED " + std::to_string(order->GetOrderId()),
+                clients);
       NotifyExecutions(engine.AddOrder(std::move(order)), clients);
     }
   } else if (command.type == CommandType::CANCEL) {
     if (client.role != ClientRole::TRADER ||
         !engine.CancelOrder(command.orderId, client.id))
-      SendLine(fd, "ERROR cannot cancel order");
+      QueueLine(fd, "ERROR cannot cancel order", clients);
     else
-      SendLine(fd, "ORDER_CANCELLED " + std::to_string(command.orderId));
+      QueueLine(fd, "ORDER_CANCELLED " + std::to_string(command.orderId),
+                clients);
   }
   return true;
 }
@@ -221,6 +262,7 @@ int main(int argc, char* argv[]) {
 
   auto disconnect = [&](int fd) {
     RemoveRead(fd);
+    RemoveWrite(fd);
     close(fd);
     clients.erase(fd);
   };
@@ -242,17 +284,33 @@ int main(int argc, char* argv[]) {
       if (fd == serverFd) {
         int clientFd = accept(serverFd, nullptr, nullptr);
         if (clientFd >= 0) {
+          if (!SetNonBlocking(clientFd)) {
+            close(clientFd);
+            continue;
+          }
           clients.emplace(
               clientFd,
-              ConnectedClient{nextClientId++, ClientRole::UNKNOWN, {}, {}, {}});
+              ConnectedClient{
+                  nextClientId++, ClientRole::UNKNOWN, {}, {}, {}, {}, false});
           RegisterRead(clientFd);
         }
         continue;
       }
       if (clients.find(fd) == clients.end()) continue;
 
+      if (events[index].filter == EVFILT_WRITE) {
+        ConnectedClient& client = clients.at(fd);
+        if (!FlushClient(client, fd)) {
+          disconnect(fd);
+        } else if (client.closing && client.output.empty()) {
+          disconnect(fd);
+        }
+        continue;
+      }
+
       char buffer[4096];
       ssize_t bytes = read(fd, buffer, sizeof(buffer));
+      if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
       if (bytes <= 0) {
         disconnect(fd);
         continue;
@@ -274,6 +332,7 @@ int main(int argc, char* argv[]) {
           disconnect(fd);
           break;
         }
+        if (client.closing) break;
       }
     }
   }

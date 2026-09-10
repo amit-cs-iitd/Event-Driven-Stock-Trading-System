@@ -6,9 +6,39 @@
 
 #include <cerrno>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "includes/port.h"
+
+namespace {
+
+bool SendAll(int fd, const std::string& message) {
+  std::size_t sent = 0;
+  while (sent < message.size()) {
+    ssize_t count = send(fd, message.data() + sent, message.size() - sent, 0);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (count == 0) return false;
+    sent += static_cast<std::size_t>(count);
+  }
+  return true;
+}
+
+bool IsAllowedCommand(const std::string& line) {
+  std::istringstream input(line);
+  std::string command;
+  std::string instrument;
+  std::string extra;
+  input >> command >> instrument;
+  if (command == "QUIT") return instrument.empty() && !(input >> extra);
+  if (command != "SUBSCRIBE" && command != "UNSUBSCRIBE") return false;
+  return (instrument == "JNST" || instrument == "IMCT") && !(input >> extra);
+}
+
+}  // namespace
 
 int main(int argc, char* argv[]) {
   const char* ip_arg;
@@ -62,8 +92,12 @@ int main(int argc, char* argv[]) {
         descriptors[0].fd = -1;
         descriptors[0].events = 0;
       } else {
+        if (!IsAllowedCommand(line)) {
+          std::cerr << "Allowed commands: SUBSCRIBE, UNSUBSCRIBE, QUIT\n";
+          continue;
+        }
         line += '\n';
-        if (send(socketFd, line.data(), line.size(), 0) < 0) break;
+        if (!SendAll(socketFd, line)) break;
       }
     }
     if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {

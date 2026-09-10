@@ -10,6 +10,24 @@
 
 #include "includes/port.h"
 
+namespace {
+
+bool SendAll(int fd, const std::string& message) {
+  std::size_t sent = 0;
+  while (sent < message.size()) {
+    ssize_t count = send(fd, message.data() + sent, message.size() - sent, 0);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (count == 0) return false;
+    sent += static_cast<std::size_t>(count);
+  }
+  return true;
+}
+
+}  // namespace
+
 int main(int argc, char* argv[]) {
   const char* ip_arg;
   const char* port_arg;
@@ -63,7 +81,7 @@ int main(int argc, char* argv[]) {
         descriptors[0].events = 0;
       } else {
         line += '\n';
-        if (send(socketFd, line.data(), line.size(), 0) < 0) break;
+        if (!SendAll(socketFd, line)) break;
       }
     }
     if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
