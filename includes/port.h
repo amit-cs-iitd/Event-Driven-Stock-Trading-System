@@ -5,7 +5,7 @@
 constexpr unsigned long MAX_PORT_NUMBER = 65535;
 using Port = unsigned short;
 
-bool ParsePort(const char* text, Port& port) {
+inline bool ParsePort(const char* text, Port& port) {
   try {
     size_t position = 0;
     unsigned long value = std::stoul(text, &position);
